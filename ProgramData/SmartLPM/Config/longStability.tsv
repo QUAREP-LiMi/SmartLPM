@@ -1,12 +1,13 @@
 Process:
 wavelengths	[405, 488, 561, 640]
 setPowers	[80]
-duration	3600
-measurementInterval	120
-averageInterval	1
-readoutInterval	1
-signaturePause	2
+duration	7200.0
+numberOfCycles	24.0
+measurementInterval	1.0
+sampleRate	20.0
+transientWindowms	100.0
+signaturePause	20.0
 order	LP
-dataSavePath	C:\ProgramData\SmartLPM\Data
+dataSavePath	D:/PROJECTS/SmartLPM-main/SmartLPM-main/ProgramData/SmartLPM/Data
 lightSourceModel	example light source
 lightSourceIdentifier	test setup
