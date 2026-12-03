@@ -251,7 +251,7 @@ class InputBox(QWidget):
         print(inputText)
         try:
             self.value = float(inputText)
-            self.value = np.floor(self.value)
+            #self.value = np.floor(self.value)
             #self.value = int(inputText)
             self.function()
         except ValueError:

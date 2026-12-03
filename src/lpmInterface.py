@@ -15,13 +15,13 @@ This program is free software: you can redistribute it and/or modify
 
 import os, csv, time
 import numpy as np
-from TLPM import TLPM
+from third_part_component import TLPM
 from timeit import default_timer as timer
 from datetime import datetime, timedelta
 import xml.etree.ElementTree as ET
 
-from PySide6.QtCore import QThread, QObject, Signal, Slot, QEventLoop
-
+from PySide6.QtCore import QThread, QObject, Signal, Slot, QEventLoop, QTimer, QElapsedTimer
+from PySide6.QtWidgets import QProgressDialog
 from ctypes import c_long, c_ulong, c_uint32, byref, create_string_buffer, c_bool, c_char_p, c_int, c_int16, \
     c_double
 
@@ -97,6 +97,28 @@ class PowerMeter(QObject):
             print("Correction factors, returnStats: ", self.calibrationTable)
             self.isCalibrated = True
             self.calibrationReady.emit(self.calibrationTable)
+
+    def calilbrateFromResponsivities(self, wavelengthSeries, referenceWavelength):
+        self.referenceWavelength = referenceWavelength
+        self.wavelengthSeries = wavelengthSeries
+        self.calibrationTable = []
+        responsivities = []
+        responsivity = c_double()
+        self.sensor.connect()
+        for wavelength in self.wavelengthSeries:
+            self.sensor.bridge.setWavelength(c_double(float(wavelength)))
+            self.sensor.bridge.getPhotodiodeResponsivity(0, byref(responsivity))
+            print("responsivity: "+str(responsivity))
+            responsivities.append(responsivity.value)        
+
+        selection = wavelengthSeries.index(referenceWavelength)
+        print('selection: '+str(selection))
+        for wavelengthInd in range(len(self.wavelengthSeries)):
+            self.calibrationTable.append(responsivities[selection]/responsivities[wavelengthInd])
+            print(self.calibrationTable)
+        self.sensor.disconnect()
+        self.isCalibrated = True
+        self.calibrationReady.emit(self.calibrationTable)
     
     def runCalibrationLoop(self, wavelengthSeries, referenceWavelength, runningMode):
         # We request a short series of measurements or the same source,
@@ -109,28 +131,80 @@ class PowerMeter(QObject):
         self.noiseSeries   = []
         self.calibrationTable = []
 
-        duration   = 5 # 5s measurement by default
-        avgTime    = 1 # 1s averaging
+        duration   = 5   # 5s measurement by default
+        avgTime    = 1   # 1s averaging
+        sampleRate = 0.2 # measurement sample rate
+
+        totalDurationMs = len(self.wavelengthSeries) * duration * 1000
+
+        elapsedTimer = QElapsedTimer()
+        progressTimer = QTimer()
+        progressDialog = QProgressDialog(
+            "calibrating response...",
+            None, # no Cancel button
+            0,
+            totalDurationMs
+            )
+        progressDialog.setWindowTitle("Calibration in progress")
+        progressDialog.setMinimumDuration(0)
+        progressDialog.setValue(0)
+        progressDialog.setAutoClose(False)
+        progressDialog.setAutoReset(False)
+        progressDialog.show()
+
+        def updateProgress():
+            elapsed = elapsedTimer.elapsed()
+            progressDialog.setValue(min(elapsed, totalDurationMs))
+
+            completed = min(
+                len(self.wavelengthSeries),
+                elapsed // (duration * 1000)
+            )
+            progressDialog.setLabelText(
+                f"Calibration in progress: "
+                f"{completed}/{len(self.wavelengthSeries)} wavelengths completed"
+            )
 
         eventLoop = QEventLoop()
+
+        calibrationDone = False
+
         def setMeasComplete():
+            nonlocal calibrationDone
+
+            # Defensive guard: even if a signal arrives twice, finish only once.
+            if calibrationDone:
+                return
+
+            calibrationDone = True
+            print("All calibration measurements completed.")
+
+            progressTimer.stop()
+
+            # Optional, if using elapsed-time progress:
+            progressDialog.setValue(totalDurationMs)
+
+            progressDialog.close()
             eventLoop.quit()
 
         manager = MeasurementManager(self.sensor, self.returnStats)
         manager.finished.connect(setMeasComplete)
+        progressTimer.timeout.connect(updateProgress)
 
         setpower = 80 # This number is arbitrary, as we are finding ratios only
         mode = runningMode + '-calibration'
         if self.referenceWavelength in self.wavelengthSeries:
             for wavelength in self.wavelengthSeries:
-                manager.add_measurement(wavelength, setpower, 'calibration.csv', duration, avgTime, mode)
+                manager.add_measurement(wavelength, setpower, 'calibration.csv', duration, sampleRate, avgTime, mode)
+
+            elapsedTimer.start()
+            progressTimer.start(100)  # refresh progress every 100 ms
             manager.start_measurements()
             # Wait until the test peasurements are done
             eventLoop.exec()
 
         else:
             print("Cannot proceed. \nOne of the set wavelengths must correspond to the source")
-
 
 
     def calibrate(self, lambdaSeries, powerSeries, refLambda):

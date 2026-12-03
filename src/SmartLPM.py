@@ -13,13 +13,13 @@ This program is free software: you can redistribute it and/or modify
     along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
 
-import sys, os, csv
+import sys, os, csv, copy, math
 from datetime import datetime
 
 from PySide6.QtWidgets import (
     QWidget, QMainWindow, QMenuBar, QMenu, QPushButton, QDoubleSpinBox, 
     QVBoxLayout, QHBoxLayout, QLabel, QGridLayout, QComboBox, QLineEdit, 
-    QGroupBox, QSpinBox, QApplication, QSlider, QFileDialog, QLayout, QCheckBox, QProgressBar
+    QGroupBox, QSpinBox, QApplication, QSlider, QFileDialog, QLayout, QCheckBox
 )
 from PySide6.QtCore import Qt, QUrl, Signal, QEventLoop, Slot
 from PySide6.QtGui import QDesktopServices, QIcon, QAction
@@ -37,10 +37,8 @@ from lpmParser import DataObject
 from customGUI import Aesthetics, ListSelect, PushPopList, InputBox, FileAccessWidgt
 from fileInterface import TSVAccess
 
-if not os.path.exists("c:/ProgramData/SmartLPM/Config/defaultProcess.tsv"):
-    os.mkdir("c:/ProgramData/SmartLPM")
-    os.mkdir("c:/ProgramData/SmartLPM/Config")
-    shutil.copyfile(os.path.join(os.path.dirname(os.path.abspath(__file__)),"Config","defaultProcess.tsv"),r"C:\ProgramData\SmartLPM\Config\defaultProcess.tsv")
+from collections import defaultdict
+from math import sqrt
 
 class DataCanvas(FigureCanvasQTAgg):
     newThresholdByClick = Signal(float)
@@ -51,6 +49,7 @@ class DataCanvas(FigureCanvasQTAgg):
         super(DataCanvas, self).__init__(fig)
         self.dataMax = []
         self.dataMin = []
+        self.scalingFactor = 1 # Correction factor can put data out of scale
         self.reactToScroll = reactToScroll
 
         print(self.reactToScroll)
@@ -64,6 +63,8 @@ class DataCanvas(FigureCanvasQTAgg):
             self.scroll_cid = None
             self.click_cid = None
 
+    def setScalingFactor(self, scalingFactor):
+        self.scalingFactor = scalingFactor
 
     def linkSlider(self, sliderHandle):
         self.slider = sliderHandle
@@ -76,21 +77,48 @@ class DataCanvas(FigureCanvasQTAgg):
                 self.axes.plot(xData,yData[ind],'white')
             else:
                 self.axes.plot(xData,yData[ind],color='gray', linestyle='dashed')
-        self.dataMax = max(yData[0][:])
+
+        self.dataMax = max(yData[0][:]) * self.scalingFactor
         self.dataMin = min(yData[0][:])
+        #self.draw()
+
+        # Use nan-aware operations if your data may contain NaN values.
+        self.dataMax = np.nanmax(yData[0]) * self.scalingFactor
+        self.dataMin = np.nanmin(yData[0])
+
+        # Guard against an invalid or zero upper bound.
+        if not np.isfinite(self.dataMax) or self.dataMax <= 0:
+            self.dataMax = 1.0
+
+        # Enforce the desired visible range.
+        self.axes.set_autoscaley_on(False)
+        self.axes.set_ylim(0, self.dataMax)
+
         self.draw()
 
-    def drawOnTop(self,xData,yData, plotColor, connectedLines):
-        wavelengthCount = len(yData)
-        for wavelength in range(wavelengthCount):
-            if connectedLines:
-                self.axes.plot(xData,yData[wavelength],color=plotColor)
-            else:
-                self.axes.plot(xData,yData[wavelength],color=plotColor, marker='.')
-                #self.axes.plot(xData,yData[wavelength],color=plotColor, marker='.', linestyle='')
 
-        self.dataMax = max(yData)
-        self.dataMin = min(yData)            
+
+
+
+
+    def drawOnTop(self, xData, yData, plotColor, connectedLines):
+        for wavelength in range(len(yData)):
+            if connectedLines:
+                self.axes.plot(
+                    xData,
+                    yData[wavelength],
+                    color=plotColor,
+                    zorder=10,       # explicitly above ordinary lines
+                )
+            else:
+                self.axes.plot(
+                    xData,
+                    yData[wavelength],
+                    color=plotColor,
+                    marker=".",
+                    linestyle="",
+                    zorder=10,
+                )    
 
     def addSinglePlot(self,xData,yData, plotColor):
         self.axes.plot(xData,yData,color=plotColor)        
@@ -119,6 +147,19 @@ class DataCanvas(FigureCanvasQTAgg):
         # Set new Y limits
         self.axes.set_ylim(newLowerLimit, newUpperLimit)        
         self.draw()
+
+    def zoomDataView(self, zoomFactor):
+        # Get current Y limits
+        currentYlim = self.axes.get_ylim()
+        lowerLimit, upperLimit = currentYlim
+
+        _, currYLim = self.axes.get_ylim()
+        newUpperLimit = currYLim * zoomFactor
+
+        # Set new Y limits
+        self.axes.set_ylim(0, newUpperLimit)        
+        self.draw()
+
 
     def onClick(self, event):
         # Check if the click is within the axes        
@@ -172,36 +213,58 @@ class DataSignature():
                 return [int(elem) for elem in inputData]  # Convert each element to a string
 
     def calculateSignature(self):
-        # The full signature consists in power setting blocks concatenated
+        # The full signature consists in power and color setting blocks concatenated
 
         self.calculateColors(self.wavelengths)
-        
+
         setPowerArray = self.stringOrList2Array(self.setPowers)
         wavelengthArray = self.stringOrList2Array(self.wavelengths)
 
         self.powerSettingCount = len(setPowerArray)
         self.wavelengthCount   = len(wavelengthArray)
 
-        pulsesPerBlock = self.powerSettingCount * self.wavelengthCount
+        # Number of data points to be acquired
+        print("self.duration"+str(self.duration))
+        print("self.measurementInterval"+str(self.measurementInterval))
 
-        duration = self.duration-self.signaturePause # We want to prepend one section of zeros atr the beggining
-        self.readoutCount = int((duration / self.readoutInterval) + 1)
+        self.readoutCount = int((self.duration / self.measurementInterval))
 
         # The signature initialization works equally for both cases:
         self.signature  = np.zeros((self.wavelengthCount,self.readoutCount))
 
-        self.runingTimePerPulse = int(self.measurementInterval/pulsesPerBlock)
-        dataPointsPerPulse = int((self.runingTimePerPulse - self.signaturePause) / self.readoutInterval)
-        idlePointsPerPulse = int(self.signaturePause / self.readoutInterval)
+        # A block consits in the set of pulses and pauses covering all the 
+        # desired cases once. Blocks can be repeated it duration allows        
+        blocks = int(self.numberOfCycles)
 
-        PulselLen = dataPointsPerPulse + idlePointsPerPulse
+        # Block duration
+        blockDuration = (self.duration - self.signaturePause) / self.numberOfCycles
+        pulsesPerBlock = self.powerSettingCount * self.wavelengthCount
+
+        # For every block we'll assign as many pauses as pulses. Only at the end, 
+        # after all blocks are assembled we will add an initial idle cycle
+        idleCycleCountPerBlock = pulsesPerBlock
+        totalIdleTimePerBlock = idleCycleCountPerBlock * self.signaturePause
+        measurementTimePerBlock = blockDuration - totalIdleTimePerBlock        
+        self.runingTimePerPulse = measurementTimePerBlock/pulsesPerBlock
+
+        dataPointsPerPulse = int((self.runingTimePerPulse) / self.measurementInterval)
+        idlePointsPerPulse = int(self.signaturePause / self.measurementInterval)
 
         overallPulseShift = idlePointsPerPulse  # Start after one idle cycle
 
-        # a block consits in the set of pulses and pauses covering all the 
-        # desired cases once. Blocks can be repeated it duration allows        
-        blocks = int(duration/self.measurementInterval)
+        print(setPowerArray)
+        print(self.wavelengths)
+        print("self.powerSettingCount: "+str(self.powerSettingCount))
+        print("self.wavelengthCount: "+str(self.wavelengthCount))
+        print("self.readoutCount: "+str(self.readoutCount))        
+        print("number of cycles:" +str(self.numberOfCycles))
+        print("pulsesPerBlock: "+str(pulsesPerBlock))
+        print("idleCycleCountPerBlock: "+str(idleCycleCountPerBlock))
+        print("totalIdleTimePerBlock: "+str(totalIdleTimePerBlock))
+        print("measurementTimePerBlock: "+str(measurementTimePerBlock))
+        print("self.runingTimePerPulse:"+str(self.runingTimePerPulse))
 
+        
         if self.order == 'LP':
             # Powers first
             
@@ -218,6 +281,10 @@ class DataSignature():
 
             lblk = self.wavelengthCount*len(placeholder)
             blockSignature = np.zeros((self.wavelengthCount, lblk))
+
+            #print("self.wavelengthCount: "+str(self.wavelengthCount))
+            #print("Size of the blockSignature: ")
+
             # For each wavelegth indices start with an offset
             for wavelengthInd in range(self.wavelengthCount):
                 indexZero = wavelengthInd * len(placeholder)
@@ -226,7 +293,6 @@ class DataSignature():
             # repeat the full process for evey block
             for block in range(blocks):
                 for wavelengthInd in range(self.wavelengthCount):
-                    
                     self.signature[wavelengthInd, block*lblk+overallPulseShift:(block+1)*lblk+overallPulseShift] = blockSignature[wavelengthInd, :]
             
             self.signatureString = str(dataPointsPerPulse)+'T'+str(self.powerSettingCount)+'P'+str(self.wavelengthCount)+'L'
@@ -262,11 +328,18 @@ class DataSignature():
             self.signatureString = str(dataPointsPerPulse)+'T'+str(self.wavelengthCount)+'L'+str(self.powerSettingCount)+'P'
             self.structuredData = np.zeros((self.readoutCount, self.wavelengthCount,  self.powerSettingCount))
 
-    def setParameters(self, wavelengths, setPowers, measurementInterval, readoutInterval, duration, signaturePause, order):
+
+        #print(len(self.duration / range(len(self.signature[0,:]))))
+        num_points = len(self.signature[0, :])
+        print(self.duration / num_points)
+
+    def setParameters(self, wavelengths, setPowers, numberOfCycles, measurementInterval, sampleRate, transientWindowms, duration, signaturePause, order):
         self.wavelengths = wavelengths
         self.setPowers   = setPowers
+        self.numberOfCycles = numberOfCycles
         self.measurementInterval = measurementInterval
-        self.readoutInterval = readoutInterval     
+        self.sampleRate = sampleRate
+        self.transientWindowms = transientWindowms
         self.duration = duration
         self.signaturePause = signaturePause
         self.order = order
@@ -274,12 +347,13 @@ class DataSignature():
 class CalibrationWindow(QWidget):
     # Accessory window for the interactive calibration of the measurements
 
-    def __init__(self, testMode, listedWavelengths, effect):
+    def __init__(self, testMode, listedWavelengths, effect1, effect2):
         super().__init__()
         self.setWindowIcon(QIcon(os.path.dirname(__file__)+"/Resource/logo.png"))
 
         self.calibrationFactors = [] 
-        self.function = effect
+        self.function1 = effect1
+        self.function2 = effect2
         self.testMode = testMode 
         self.calibrationWavelengths = ['empty']
         self.setWavelength = listedWavelengths
@@ -287,27 +361,27 @@ class CalibrationWindow(QWidget):
         layout = QGridLayout()
 
         # Widgets
-        self.calibrationWidget = PushPopList('Wavelengths considered', 'nm',self.updateList)
+        self.wavelengthTag = QLabel("wavelengths [nm]:")
+        self.lambdaDisplay = QLineEdit(self)
+        self.lambdaDisplay.setText(str(self.setWavelength))
+
         self.setWavelengthSel = ListSelect('Select set wavelength', self.calibrationWavelengths,
                                            self.calibrationWavelengths, self.setCentralWavelength)
-        self.startCalibrationBtn = QPushButton("Calibrate", self)
+        self.startCalibrationBtn = QPushButton("get \u03BB factors \n(measured)", self)        
+        self.startCalibrationBtn.clicked.connect(self.function1)
+
+        self.calibrateFromSensor = QPushButton("get \u03BB factors \n(sensor calibration)", self)
+        self.calibrateFromSensor.clicked.connect(self.function2)
+
+        self.updateList()
         
-        self.startCalibrationBtn.clicked.connect(self.function)
+        layout.addWidget(self.wavelengthTag, 0,0)
+        layout.addWidget(self.lambdaDisplay, 1,0)
 
-        self.progressBar = QProgressBar()
-        self.progressBar.setRange(0, len(listedWavelengths))
-
-        # Configure window
-        layout.addWidget(self.calibrationWidget, 0,0)
-        layout.addWidget(self.setWavelengthSel, 1,0)
-        layout.addWidget(self.progressBar, 2,0)
-        layout.addWidget(self.startCalibrationBtn, 2,1)
+        layout.addWidget(self.setWavelengthSel, 2,0)
+        layout.addWidget(self.startCalibrationBtn, 1,1)
+        layout.addWidget(self.calibrateFromSensor, 2,1)
         self.setLayout(layout)
-
-        # Initialize the list with the experiment defined
-        for inputWavelength in self.setWavelength:
-            self.calibrationWidget.inputBox.setText(str(inputWavelength))
-            self.calibrationWidget.addElement()
 
     def closeEvent(self, event):
         return self.setWavelength, self.calibrationFactors
@@ -318,7 +392,8 @@ class CalibrationWindow(QWidget):
 
     def updateList(self):
         # Updates the list for selecting a central wavelength
-        self.calibrationWavelengths = self.calibrationWidget.list
+        #self.calibrationWavelengths = self.calibrationWidget.list
+        self.calibrationWavelengths = self.setWavelength
         self.setWavelengthSel.choices = self.calibrationWavelengths
         self.setWavelengthSel.listDisplay.clear()
         items = []
@@ -392,9 +467,10 @@ class programGUI(QMainWindow):
             "wavelengths",
             "setPowers",
             "duration",
+            "numberOfCycles",
             "measurementInterval",
-            "averageInterval",
-            "readoutInterval",            
+            "sampleRate",
+            "transientWindowms",
             "signaturePause",
             "order",
             "dataSavePath",
@@ -405,7 +481,7 @@ class programGUI(QMainWindow):
         self.configFile = "defaultProcess.tsv"
 
         self.data = DataObject()
-        
+
         self.wavelengths = []
         self.setPowers   = []
         self.calibrationFactors = []
@@ -415,6 +491,8 @@ class programGUI(QMainWindow):
         self.lightSourceModel = ""
         self.lightSourceIdentifier = ""
 
+
+        self.realTimePowers = []
 
         # How to handle plots: automatic 
         # reassignment and correction 
@@ -449,6 +527,9 @@ class programGUI(QMainWindow):
         # order of the measurements and time intervals
         # .................................................................
         self.SetupPanel = QWidget(self)
+
+        self.SetupPanel.setObjectName("SetupPanel")
+
         self.SetupPanelLayout = QGridLayout()
         
         self.SetupPanel.setLayout(self.SetupPanelLayout)
@@ -461,14 +542,18 @@ class programGUI(QMainWindow):
         self.setupPanelTitle.setStyleSheet(Aesthetics.titleBar)
 
         self.durationInput = InputBox('Duration','s', self.updateDurationAndReplot)
+        self.cycleCountInput = InputBox('Number of cycles','#', self.updateCyclesAndReplot)
+
         self.measurementIntervalInput = InputBox('Acquisition interval','s', self.updateAcquisitionRateAndReplot)        
-        self.readoutIntervalInput = InputBox('sample interval','s', self.updateReadoutIntervalAndReplot)        
-        self.signaturePauseInput = InputBox('signature pause','s', self.updateSignaturePauseAndReplot)        
+        self.sampleRateInput = InputBox('sample rate','Hz', self.updatesampleRateAndReplot)
+        self.transientWindowInput = InputBox('transient window','ms', self.updateTransientWindowAndReplot)        
+        self.signaturePauseInput = InputBox('signature pause','s', self.updateSignaturePauseAndReplot)    
+
         # Order selection ...........        
         self.orderChoices     = ['LP', 'PL']
         self.orderChoiceNames = ['wavelengths(powers)', 'powers(wavelengths)']
-        self.orderSettingWidget = ListSelect('Acquisition', self.orderChoices, self.orderChoiceNames, self.updateOrderAndReplot)        
-        self.orderSettingWidget.listDisplay.setFixedWidth(150)
+        self.orderSettingWidget = ListSelect('Acquisition sequence', self.orderChoices, self.orderChoiceNames, self.updateOrderAndReplot)
+        self.orderSettingWidget.listDisplay.setFixedWidth(200)
         # Wavelength & power setting ...........
         self.wavelengthWidget = PushPopList('wavelengths:','nm', self.updateWavelengthsAndReplot)        
         self.powerSettingWidget = PushPopList('power setting:','%', self.updatePowersAndReplot)
@@ -482,8 +567,8 @@ class programGUI(QMainWindow):
             "select_files"
             )
 
-        for box in [self.durationInput, self.readoutIntervalInput, 
-                    self.signaturePauseInput,self.measurementIntervalInput]:
+        for box in [self.durationInput, self.cycleCountInput, self.sampleRateInput, 
+                    self.transientWindowInput, self.signaturePauseInput,self.measurementIntervalInput]:
             box.layout.setSpacing(20)
             box.titleLbl.setFixedWidth(120)
             box.inputEdit.setFixedWidth(70)
@@ -525,10 +610,14 @@ class programGUI(QMainWindow):
         self.SetupPanelLayout.addWidget(self.setupPanelTitle, 0,0, titleSpanH, titleSpanV)
         
         self.inputBoxesLayout.addWidget(self.durationInput, 0,0)
-        self.inputBoxesLayout.addWidget(self.measurementIntervalInput, 1,0)
-        self.inputBoxesLayout.addWidget(self.readoutIntervalInput, 2,0)
-        self.inputBoxesLayout.addWidget(self.signaturePauseInput, 3,0)
+        self.inputBoxesLayout.addWidget(self.cycleCountInput, 1,0)
         
+        self.inputBoxesLayout.addWidget(self.measurementIntervalInput, 2,0)
+        self.inputBoxesLayout.addWidget(self.sampleRateInput, 3,0)        
+
+        self.inputBoxesLayout.addWidget(self.transientWindowInput, 4,0)
+        self.inputBoxesLayout.addWidget(self.signaturePauseInput, 5,0)
+                
         self.selectorLayout.addWidget(self.orderSettingWidget,0,0,settingSpanV,settingSpanH)
         self.selectorLayout.addWidget(self.wavelengthWidget,1,0,settingSpanV,settingSpanH)
         self.selectorLayout.addWidget(self.powerSettingWidget,2,0,settingSpanV,settingSpanH)
@@ -557,7 +646,7 @@ class programGUI(QMainWindow):
         reactToScroll = True
         self.DataCanvas = DataCanvas(reactToScroll, width=5, height=4, dpi=100)
         # The line below connects the two mechanisms to set the threshold
-        self.DataCanvas.newThresholdByClick.connect(self.thresholdAdjustedByClick)
+        self.DataCanvas.newThresholdByClick.connect(self.setNewThresholdValue)
 
         # Data files
         self.dataFileWdgt = FileAccessWidgt(
@@ -790,11 +879,11 @@ class programGUI(QMainWindow):
             print('Files will be split by power')
         else:
             self.splitByPower = False
-            print('Files will not be split by power')
+            print('Power ramps will be combined in linearity plots')
 
     def toggleDynamicReassignment(self):
         if self.dynReasChk.isChecked():
-            self.thresholdAdjustedByClick(self.data.threshold)
+            self.setNewThresholdValue(self.data.setThreshold)
             self.dynReassignment = True
             self.dataWasReassigned = True
         else:
@@ -821,14 +910,24 @@ class programGUI(QMainWindow):
                     print("Window already closed")
 
         self.selectorDisable(self.refWavelthInput, "Fixed by calibration")
+        self.calibrationFactors = self.calibrationTable
+        self.DataCanvas.setScalingFactor(max(self.calibrationFactors)* 1.1)
+
+    def loadCalibrationFromSensor(self):
+        # Here we read the calibration table from the power meter directly
+        print("Setting up conversions from the sensor\'s internal calibration")
+        
+        self.device.calibrationReady.connect(self.onCalibrationAvailable)
+        self.device.calilbrateFromResponsivities(
+            self.CalibrationWindow.calibrationWavelengths, 
+            self.CalibrationWindow.setWavelength
+        )
 
     def runCalibration(self):
 
         self.device.calibrationReady.connect(self.onCalibrationAvailable)
 
         print('passing ',self.CalibrationWindow.setWavelength)
-        
-        self.device.progressBarHdl = self.CalibrationWindow.progressBar
         
         if self.testMode == True:
             self.device.runCalibrationLoop(
@@ -851,10 +950,15 @@ class programGUI(QMainWindow):
         
 
     def assignCurrPoint(self, currElementInd, currPulse, indL, indP, currentPower):
-
-        if currentPower <= self.data.threshold:
+        # Classifies the last measurement according to the predicted wavelength / set power 
+        # combination for the currect pulse
+        if currentPower <= self.data.setThreshold:
+            # Apply threshold
             currentPower = 0
         else:
+            # Value above threshold -> has to be classified
+            # We exclude currElementInd == 0 to make sure that our data series starts at 0 power
+            # i.e. not in the middle of a pulse
             if (currElementInd > 0) and (np.all(self.reassignedData[currElementInd,:] == 0)) :
                 # A new pulse starts
                 currPulse = currPulse + 1
@@ -881,12 +985,11 @@ class programGUI(QMainWindow):
                             else:
                                 indL = 0
 
-        if(self.dynCorrection and self.calibrationConsistency):
-            currentPower = currentPower * self.calibrationTable[indL]
 
-        currElementInd = currElementInd+1        
+        currElementInd = currElementInd+1
         self.structuredData[currElementInd,indL,indP] = currentPower
-        self.reassignedData[currElementInd,indL] = currentPower        
+        self.reassignedData[currElementInd,indL] = currentPower
+
         self.pointers[currElementInd, :] = [indL,indP]
 
         print('pulse: ', currPulse, 
@@ -894,23 +997,58 @@ class programGUI(QMainWindow):
                 'set power: ',self.setPowers[indP],
                 '-> data[' + str(indL)+ ',' + str(indP) + ']' )
 
-
         return currElementInd, currPulse, indL, indP
 
+    def filterTransientPointsRealTime(self, filteredPowers):
+        # remove the data points at both sides of the transient windows
+        if self.measurementInterval <= 0:
+            raise ValueError("measurementInterval must be greater than zero.")
+        # Number of points to remove on each side of a zero point.
+        deltaIndex = math.ceil(
+            (self.transientWindowms / 1000) / (2 * self.measurementInterval)
+        )
+
+        #vectorLen = len(self.realTimePowers)      
+        vectorLen = len(filteredPowers)      
+        indicesToFilter = set()
+
+        # Work from the original array, then apply filtering only afterward,
+        # so newly set zeroes do not cause a domino effect.
+        for index in range(vectorLen):
+
+            if (filteredPowers[index] <= self.data.setThreshold ):
+                minInd = max(0,index - deltaIndex)
+                maxInd = min(index + deltaIndex +1, vectorLen)
+                indicesToFilter.update(range(minInd, maxInd))
+
+        return indicesToFilter
+
     def reassignData(self):
-                        
+
         print("Applying signature: ", self.signature.signatureString)
 
-        if any(self.data.measuredPower):
-            self.tmpData = self.data
+        if (self.data.setThreshold != self.data.appliedThreshold):
+            self.dataWasReassigned = False
+        
+        if any(self.data.measuredPower) and not self.dataWasReassigned:
+            # retrieve the unmodified copy
+            
+            self.oldData = copy.deepcopy(self.data)
+            #self.data = self.oldData
+            self.data = copy.deepcopy(self.oldData)
+            #self.tmpData = self.data
+            self.tmpData = copy.deepcopy(self.data)
             
             self.tmpData.wavelengthArray = np.zeros(len(self.data.measuredPower))
             self.tmpData.powerSettingArray = np.zeros(len(self.data.measuredPower))
 
-            print('applying threshold: ', self.tmpData.threshold)
+            print('applying threshold: ', self.tmpData.setThreshold)
             self.tmpData.applyThreshold()
+            
             self.tmpData.setSignature(self.signature.signatureString)
             self.tmpData.parseSignature()
+
+            self.tmpData.filterTransientPoints(self.transientWindowms, self.measurementInterval)
 
             print('Field labels: ',self.tmpData.fieldLabels)
             print('Field element count: ',self.tmpData.fieldElemCount)
@@ -970,8 +1108,7 @@ class programGUI(QMainWindow):
 
                     self.tmpData.wavelengthArray[point]   = self.signature.wavelengths[indL]
                     self.tmpData.powerSettingArray[point] = self.signature.setPowers[indP]
-                    self.data = self.tmpData
-                    
+            
             self.displaySortedData()
             self.dataWasReassigned = True
             if(self.dynCorrection):
@@ -1027,8 +1164,13 @@ class programGUI(QMainWindow):
 
         self.orderSettingWidget.listDisplay.setCurrentIndex(self.orderSettingWidget.choices.index(self.order))
         self.durationInput.inputEdit.setText(str(self.duration))
+
         self.measurementIntervalInput.inputEdit.setText(str(self.measurementInterval))
-        self.readoutIntervalInput.inputEdit.setText(str(self.readoutInterval))
+
+        self.cycleCountInput.inputEdit.setText(str(self.numberOfCycles))
+
+        self.sampleRateInput.inputEdit.setText(str(self.sampleRate))
+        self.transientWindowInput.inputEdit.setText(str(self.transientWindowms))
         self.signaturePauseInput.inputEdit.setText(str(self.signaturePause))
 
         self.setMetadata(self.lightSourceModel,self.lightSourceIdentifier)
@@ -1049,7 +1191,7 @@ class programGUI(QMainWindow):
         self.setupFileWdgt.filePathDisplay.setText(fullPath)
 
     def openCalibrationWindow(self):
-        self.CalibrationWindow  = CalibrationWindow(self.testMode, self.wavelengths, self.runCalibration)
+        self.CalibrationWindow  = CalibrationWindow(self.testMode, self.wavelengths, self.runCalibration, self.loadCalibrationFromSensor)
         self.CalibrationWindow.show()
     
     def openMetadataWindow(self):
@@ -1114,19 +1256,17 @@ class programGUI(QMainWindow):
             runningMode = 'system-standard'
 
         self.dataFileName = basefilename+'-blindMode.txt'
-        self.avgTime_sec = self.readoutInterval
-        self.manager.add_measurement(currSetWavelength, currSetPower, self.dataFileName, self.duration, self.avgTime_sec, runningMode)
+        self.manager.add_measurement(currSetWavelength, currSetPower, self.dataFileName, self.duration, self.measurementInterval, self.sampleInterval/1000, runningMode)
         self.manager.start_measurements()
         self.acqEventLoop.exec()
         
         # This saves the raw data into a buffer to allow offline reassignment
-        self.data.measuredPower = self.acquiredData[1]
+        self.data.measuredPower = self.acquiredData[1]        
         self.acquiringNow = False
 
         self.StartButton.setText("Aquire now")
         return currSetWavelength
     
-
     def convertToSeconds(self,timestampArray):       
         secArray = []
 
@@ -1152,16 +1292,16 @@ class programGUI(QMainWindow):
        
         if os.path.isfile(path):
             savePath, baseName = os.path.split(path[:-4])
-            filename0 = baseName + datetime.now().strftime("%Y%m%d-%H%M_")
+            basenameWithTimestamp = baseName + datetime.now().strftime("%Y%m%d-%H%M_")
         elif(os.path.isdir(path)):
             savePath = path
-            filename0 = datetime.now().strftime("%Y%m%d-%H%M_")
+            basenameWithTimestamp = datetime.now().strftime("%Y%m%d-%H%M_")
 
         # Ensure that the destination folder exists
         if not os.path.exists(savePath):
             os.makedirs(savePath, exist_ok=True)
 
-        filename1 = filename0 + 'raw.txt'
+        rawDataFileName = basenameWithTimestamp + 'raw.txt'
 
         # The block below works if the file list is flushed while starting 
         # a new acquisition
@@ -1176,7 +1316,7 @@ class programGUI(QMainWindow):
         
         # Save the originalData
 
-        outputPathRawData = os.path.join(savePath,filename1)
+        outputPathRawData = os.path.join(savePath,rawDataFileName)
         print(outputPathRawData)
 
         if self.dataWasReassigned:
@@ -1189,28 +1329,41 @@ class programGUI(QMainWindow):
                     finalSavePath = os.path.join(finalSavePath, str(self.lightSourceIdentifier))
                     os.makedirs(finalSavePath, exist_ok=True)
             # Info file
-            self.saveInfoFile(finalSavePath, filename0)
+            self.saveInfoFile(finalSavePath, basenameWithTimestamp)
             # All data files sorted by wavelength
+
+            isLinearityRun = (
+                not self.splitByPower
+                and len(self.setPowers) > 1
+            )
+
+            averageStats = {}  # Define once, not once per wavelength.
+
             for wavelengthInd in range(len(self.signature.wavelengths)):
 
-                filename2 = filename0 + str(self.signature.wavelengths[wavelengthInd]) + 'nm'
+                filenameIncludingWavelength = basenameWithTimestamp + str(self.signature.wavelengths[wavelengthInd]) + 'nm'
 
                 if self.splitByPower:
+                    # Assuming we split differend power settings over files, in principle no systematic  
+                    # lineary checks are being carried out.
                     if((self.order == 'PL' and self.duration >= 1800) |
                         (self.order == 'LP' and self.duration / self.signature.powerSettingCount > 1800)
                         ):
                         # Wavelengths interleaved for more than 30 minutes or 
-                        # a series of more that 30 minuted per wavelength
+                        # a series of more that 30 minutes per wavelength
                         protocolStr = 'long'
                     else:
+                        # For all other cases assume short tests
                         protocolStr = 'short'
+
                     for powerInd in range(len(self.signature.setPowers)):
-                        filename3 = filename2 + '_' + protocolStr + '_' + str(self.setPowers[powerInd]) + '%.txt'                    
+                        # build file names using power settings
+                        filename3 = filenameIncludingWavelength + '_' + protocolStr + '_' + str(self.setPowers[powerInd]) + '%.txt'
                         outputPathsFilteredData[(wavelengthInd, powerInd)] = os.path.join(finalSavePath,filename3)
                 else:
-
+                    # Power settings are not being split over files
                     if(len(self.setPowers)>1):
-                        # More than one intensity -> linear
+                        # More than one power setting -> it most be a linearity check
                         protocolStr = 'linear'
                     elif((self.order == 'PL' and self.duration >= 1800) |
                         (self.order == 'LP' and self.duration / self.signature.powerSettingCount > 1800)
@@ -1219,16 +1372,38 @@ class programGUI(QMainWindow):
                         # a series of more that 30 minuted per wavelength
                         protocolStr = 'long'
                     else:
+                        # Like before
                         protocolStr = 'short'
                     
                     if protocolStr == 'linear':
-                        filename2 = filename2 + '_' + protocolStr + '.txt'
+                        # Linearity checks. We accumulate data in a *linear-raw.txt file and
+                        # results (after averaging) on a *linear.txt file
+
+                        tmpFileName = filenameIncludingWavelength
+
+                        filenameIncludingWavelength = tmpFileName + '_' + protocolStr + '-raw.txt'
+                        # File name for the averaged linearity data
+                        outputPathAveraged  = tmpFileName + '_' + protocolStr + '.txt'
+
+                        # key: (wavelength index, power index)
+                        # value: [last_timestamp, wavelength, setting, count, mean, M2]
+                        #
+                        # M2 is used to calculate sample standard deviation incrementally.
+
+
                     elif (protocolStr == 'long' or protocolStr == 'short'):
-                        filename2 = filename2 + '_' + protocolStr + '_' + str(self.setPowers[0]) + '%.txt'
+                        filenameIncludingWavelength = filenameIncludingWavelength + '_' + protocolStr + '_' + str(self.setPowers[0]) + '%.txt'
                     
-                    outputPathsFilteredData[(wavelengthInd)]= os.path.join(finalSavePath,filename2)
+                    #outputPathsFilteredData[(wavelengthInd)]= os.path.join(finalSavePath,filename2)
+                    # Linear raw files are stored next to the main raw-data file.
+                    # Other filtered files remain in the Light Sources directory.
+                    if protocolStr == 'linear':
+                        outputPathsFilteredData[wavelengthInd] = os.path.join(savePath, filenameIncludingWavelength)
+                    else:
+                        outputPathsFilteredData[wavelengthInd] = os.path.join(finalSavePath, filenameIncludingWavelength)
         
         header_written = {key: False for key in outputPathsFilteredData}
+
         with open(inputFullPath, 'r', newline='') as infile, open(outputPathRawData, 'w+', newline='') as outfileMain:
             reader = csv.reader(infile, delimiter='\t')
             writer1 = csv.writer(outfileMain, delimiter='\t')
@@ -1294,29 +1469,90 @@ class programGUI(QMainWindow):
                     with open(file, 'a+', newline='') as outfileFiltered:
                         writer2 = csv.writer(outfileFiltered, delimiter='\t')
                         if not header_written[fileKey]:
-                            # Write the header to this file only once
+                            # Write the header once, but continue processing this first data row.
                             writer2.writerow(header)
                             header_written[fileKey] = True
-                        else:
-                            row[1] = str(self.signature.wavelengths[wavelengthInd])
-                            row[2] = str(self.signature.setPowers[powerInd])
-                            
-                            
-                            tempValue = float(row[3])
-                            if tempValue >= self.data.threshold:                                
 
-                                # Exclude raw data points below threshold
-                                print(row)
-                                if self.dataWasRecalibrated:
-                                    # Apply corrections before saving data
-                                    tempValue = self.calibrationTable[wavelengthInd] * tempValue
-                                
-                                if not isTransitionPoint:
-                                    # transition points will not be written
+                        row[1] = str(self.signature.wavelengths[wavelengthInd])
+                        row[2] = str(self.signature.setPowers[powerInd])
 
-                                    row[3] = tempValue
-                                    writer2.writerow(row)
+                        tempValue = float(row[3])
 
+                        if tempValue >= self.data.setThreshold:
+                            # Apply calibration before saving and averaging.
+                            if self.dataWasRecalibrated:
+                                tempValue = self.calibrationTable[wavelengthInd] * tempValue
+
+                            if not isTransitionPoint:
+                                row[3] = tempValue
+                                writer2.writerow(row)
+
+                                # Only linearity acquisitions produce averages.
+                                if isLinearityRun:
+                                    statsKey = (wavelengthInd, powerInd)
+
+                                    timestamp = row[0]
+                                    wavelength = self.signature.wavelengths[wavelengthInd]
+                                    setting = self.signature.setPowers[powerInd]
+
+                                    if statsKey not in averageStats:
+                                        # timestamp, wavelength, setting, count, mean, M2
+                                        averageStats[statsKey] = [
+                                            timestamp,
+                                            wavelength,
+                                            setting,
+                                            1,
+                                            tempValue,
+                                            0.0
+                                        ]
+                                    else:
+                                        stats = averageStats[statsKey]
+
+                                        # Preserve the last valid measurement time for this group.
+                                        stats[0] = timestamp
+
+                                        # Welford online mean and sample-standard-deviation update.
+                                        stats[3] += 1
+                                        count = stats[3]
+
+                                        delta = tempValue - stats[4]
+                                        stats[4] += delta / count
+                                        delta2 = tempValue - stats[4]
+                                        stats[5] += delta * delta2
+
+
+        if protocolStr == 'linear':
+            # If power ramps are aquired the values with a given intensity are plced together on the 
+            # *linear-raw.txt files. To build the linearity curves we need an average value per setting
+            print('outputPathAveraged: '+outputPathAveraged)
+            with open(os.path.join(finalSavePath,outputPathAveraged), "w", newline="") as outfileAveraged:
+                writerAverage = csv.writer(outfileAveraged, delimiter="\t")
+
+                writerAverage.writerow([
+                    "timestamp",
+                    "wavelength",
+                    "setting",
+                    "power",
+                    "RMS"
+                ])
+
+                for statsKey in sorted(averageStats):
+                    timestamp, wavelength, setting, count, meanPower, m2 = averageStats[statsKey]
+
+                    # This is sample standard deviation, matching pandas .std()
+                    # and the RMS values in your example.
+                    if count > 1:
+                        rms = sqrt(m2 / (count - 1))
+                    else:
+                        rms = 0.0
+
+                    writerAverage.writerow([
+                        timestamp,
+                        wavelength,
+                        setting,
+                        meanPower,
+                        rms
+                    ])
 
         return savePath
 
@@ -1331,48 +1567,69 @@ class programGUI(QMainWindow):
             self.timePoints.append(currTimePoint - self.timeZero)
 
         if (self.dynReassignment and self.acquiringNow):
+            filteredPowers = self.realTimePowers
+            indicesToFilter = self.filterTransientPointsRealTime(filteredPowers)
+            for index in indicesToFilter:
+                filteredPowers[index] = 0
+            print("Last filtered power:", filteredPowers[-1])
 
-            nextElement, self.realTimePulse, self.realTimeLInd, self.realTimePind = \
-                self.assignCurrPoint(self.realTimePoint, self.realTimePulse, 
-                                     self.realTimeLInd, self.realTimePind, self.realTimePowers[-1])
-            if self.realTimePulse >= 0:
+            _, self.realTimePulse, self.realTimeLInd, self.realTimePind = \
+                self.assignCurrPoint(self.realTimePoint, 
+                                     self.realTimePulse, 
+                                     self.realTimeLInd, 
+                                     self.realTimePind, 
+                                     filteredPowers[self.realTimePoint]
+                                     )
+            if self.dynCorrection:
                 # Wavelength and power indices only make sense when pulses start (self.realTimePulse >=0)
-                self.structuredData[self.realTimePoint,self.realTimeLInd,self.realTimePind] = \
-                    self.realTimePowers[self.realTimePoint]
-                self.reassignedData[self.realTimePoint,self.realTimeLInd] = self.realTimePowers[self.realTimePoint]
-            self.realTimePoint = nextElement
-        else:
-            self.realTimePoint = self.realTimePoint + 1
+                correctedPower = filteredPowers[self.realTimePoint]* self.calibrationFactors[self.realTimeLInd]
+                self.structuredData[self.realTimePoint,
+                                    self.realTimeLInd,
+                                    self.realTimePind] = correctedPower
+                    
+                self.reassignedData[self.realTimePoint,
+                                    self.realTimeLInd] = correctedPower
 
+        self.realTimePoint = self.realTimePoint + 1
         self.acquiredData = np.array([self.timePoints, self.realTimePowers])
 
         # Recalculate the limits for the threshold range
-        if self.realTimePowers:
+        if len(self.realTimePowers) > 0:
             self.dataLength = len(self.realTimePowers)
-            
-            self.minPowserMeasured = min(self.realTimePowers)
-            self.maxPowserMeasured = max(self.realTimePowers)                
 
-            self.thresholdLine = np.ones(self.dataLength)*self.data.threshold
-            
+            self.minPowserMeasured = min(self.realTimePowers)
+            self.maxPowserMeasured = max(self.realTimePowers)
+            self.thresholdLine = np.ones(self.dataLength)*self.data.setThreshold
+
             if self.maxPowserMeasured != self.minPowserMeasured:
                 
-                self.DataCanvas.axes.set_ylim(self.minPowserMeasured, self.maxPowserMeasured)
+                newMin = max(0,self.minPowserMeasured*0.9)
+                newMax = self.maxPowserMeasured * 1.1
+
+                self.DataCanvas.axes.set_ylim(newMin, newMax)
 
                 self.ThresholdSliderStep = (self.maxPowserMeasured - self.minPowserMeasured) / self.ThresholdSliderSteps            
                 self.ThresholdSlider.setMinimum(0)
                 self.ThresholdSlider.setMaximum(self.ThresholdSliderSteps)
-                self.ThresholdSlider.setSingleStep(self.ThresholdSliderSteps)
 
-                self.ThresholdSlider.setValue(100 * (self.data.threshold - self.minPowserMeasured)/ 
+                self.ThresholdSlider.setSingleStep(1)
+
+                sliderValue = int(
+                    self.ThresholdSliderSteps *
+                    (self.data.setThreshold - self.minPowserMeasured) /
                     (self.maxPowserMeasured - self.minPowserMeasured)
-                    )
+                )
 
-        doNotClearBefore = False        
-        self.DataCanvas.redraw(self.acquiredData[0],[self.acquiredData[1],self.thresholdLine], doNotClearBefore)
+                sliderValue = max(0, min(self.ThresholdSliderSteps, sliderValue))
+                self.ThresholdSlider.setValue(sliderValue)
+        
+        doNotClearBefore = False
+        self.DataCanvas.redraw(self.acquiredData[0, :-1],[self.acquiredData[1, :-1],self.thresholdLine[:-1]], doNotClearBefore)        
 
-        if (self.dynReassignment):            
+        if (self.dynReassignment):
             self.displaySortedDataRealTime()
+        
+        self.DataCanvas.draw_idle()
 
     def selectDataFile(self, dataFile):
         
@@ -1392,24 +1649,32 @@ class programGUI(QMainWindow):
             self.ThresholdSlider.setMinimum(0)
             self.ThresholdSlider.setMaximum(self.ThresholdSliderSteps)
             self.ThresholdSlider.setSingleStep(self.ThresholdSliderSteps)   
-            self.displayMeasData(self.data.threshold) # Initially 0
+            self.displayMeasData(self.data.appliedThreshold) # Initially 0
+            self.dataWasReassigned = False
 
     def updateDurationAndReplot(self):
         self.duration = self.durationInput.value
         if not self.duration == 0:
             self.updateSignature()
 
-    def updateReadoutIntervalAndReplot(self):
-        self.readoutInterval = self.readoutIntervalInput.value
-        self.sampleRate = self.readoutInterval
+    def updateCyclesAndReplot(self):
+        self.numberOfCycles = self.cycleCountInput.value
+        if not self.numberOfCycles == 0:
+            self.updateSignature()
+    def updateTransientWindowAndReplot(self):
+        self.transientWindowms = self.transientWindowInput.value
+
+    def updatesampleRateAndReplot(self):
+        self.sampleRate = self.sampleRateInput.value
+        self.sampleInterval = 1/self.sampleRate
         self.updateSignature()
         
     def updateSignaturePauseAndReplot(self):
-        self.signaturePause = self.signaturePauseInput.value        
+        self.signaturePause = self.signaturePauseInput.value
         self.updateSignature()
         
     def updateAcquisitionRateAndReplot(self):
-        self.measurementInterval = self.measurementIntervalInput.value
+        self.measurementInterval = float(self.measurementIntervalInput.value)
         self.updateSignature()
         
     def updateOrderAndReplot(self):
@@ -1431,9 +1696,9 @@ class programGUI(QMainWindow):
         print(self.setPowers)
         self.updateSignature()
     
-    def thresholdAdjustedByClick(self, newThreshold):
+    def setNewThresholdValue(self, newThreshold):
 
-        self.data.setThreshold(newThreshold)
+        self.data.setThresholdValue(newThreshold)
         if self.dynReassignment and self.acquiringNow:
             
             self.structuredData = np.zeros((self.signature.readoutCount, self.signature.wavelengthCount, self.signature.powerSettingCount))
@@ -1445,16 +1710,24 @@ class programGUI(QMainWindow):
             reasPrwsInd  = 0
 
             for element in range(len(self.realTimePowers)):
-                nextElement, reasPulseInd, reasWlthInd, reasPrwsInd = \
+                _, reasPulseInd, reasWlthInd, reasPrwsInd = \
                     self.assignCurrPoint(
                         element, reasPulseInd, reasWlthInd, reasPrwsInd, 
                         self.realTimePowers[element])
+
                 if reasPulseInd >= 0:
-                    # Wavelength and power set indices only make sense from the first pulse (reasPuldeInd >=0)
-                    self.structuredData[element,reasWlthInd,reasPrwsInd] = \
-                        self.realTimePowers[element]
-                    self.reassignedData[element,reasWlthInd] = self.realTimePowers[element]
-                element = nextElement
+                    if self.dynCorrection:                       
+                        # Wavelength and power set indices only make sense from the first pulse (reasPuldeInd >=0)
+                        self.structuredData[element,reasWlthInd,reasPrwsInd] = \
+                            self.realTimePowers[element] * self.calibrationFactors[reasWlthInd]
+                        self.reassignedData[element,reasWlthInd] = self.realTimePowers[element] * self.calibrationFactors[reasWlthInd]
+                        element = element+1                        
+                    else:
+                        # Wavelength and power set indices only make sense from the first pulse (reasPuldeInd >=0)
+                        self.structuredData[element,reasWlthInd,reasPrwsInd] = \
+                            self.realTimePowers[element]
+                        self.reassignedData[element,reasWlthInd] = self.realTimePowers[element]
+                        element = element+1
 
             self.realTimePoint = element
             self.realTimePulse = reasPulseInd
@@ -1462,14 +1735,15 @@ class programGUI(QMainWindow):
             self.realTimePind  = reasPrwsInd                                
 
             self.DataCanvas.axes.clear()
-            self.displaySortedDataRealTime()
+            if (self.dynReassignment):
+                self.displaySortedDataRealTime()
 
         elif len(self.data.measuredPower) != 0 or len(self.realTimePowers) != 0:
-            self.displayMeasData(self.data.threshold)
-        
+            self.displayMeasData(self.data.setThreshold)
+
     @Slot()
     def thresholdChangedOutside(self, thresholdSignal):
-        self.thresholdAdjustedByClick(thresholdSignal)
+        self.setNewThresholdValue(thresholdSignal)
 
     def thresholdChanged(self,thresholdInput):
         
@@ -1483,14 +1757,12 @@ class programGUI(QMainWindow):
         # To convert the slider position into a meaningful value
         threshold = (thresholdInput/100)*(self.maxPowserMeasured - self.minPowserMeasured) + self.minPowserMeasured        
                 
-        self.thresholdAdjustedByClick(threshold)
+        self.setNewThresholdValue(threshold)
 
-    def displayMeasData(self,newThreshold):        
-        self.data.setThreshold(newThreshold)
-
+    def displayMeasData(self,newThreshold):
+        self.data.setThresholdValue(newThreshold)
         clearBefore = True
-        print('displayMeasData -> displayMeasData(self,value), with value:',self.data.threshold)
-        self.thresholdLine = np.ones(self.dataLength)*self.data.threshold
+        self.thresholdLine = np.ones(self.dataLength)*self.data.setThreshold
         self.DataCanvas.redraw(
             self.acquiredData[0],
             [self.acquiredData[1],self.thresholdLine], 
@@ -1503,12 +1775,15 @@ class programGUI(QMainWindow):
         RGB[:,1] = self.signature.Green
         RGB[:,2] = self.signature.Blue
 
-        self.thresholdLine = np.ones(self.dataLength)*self.data.threshold
-        print('displaySortedData -> displayMeasData(self), with self.setOffset:',self.data.threshold)
+        self.thresholdLine = np.ones(self.dataLength)*self.data.setThreshold
+        print('displaySortedData -> displayMeasData(self), with self.setOffset:',self.data.setThreshold)
         self.DataCanvas.axes.clear()
         self.DataCanvas.axes.plot(self.acquiredData[0],self.thresholdLine, color = 'gray', linestyle='dashed')
+        self.DataCanvas.axes.plot(self.acquiredData[0],self.acquiredData[1], color = 'white')
         self.DataCanvas.draw()
-        for wavelength in range(self.data.wavelengthCount):
+
+        for wavelength in range(self.tmpData.wavelengthCount):
+            self.reassignedData[self.reassignedData[:, wavelength] == 0, wavelength] = np.nan
             plotColor = (RGB[wavelength,0]/255,RGB[wavelength,1]/255,RGB[wavelength,2]/255)  
             connectedLines = True
             self.DataCanvas.drawOnTop(
@@ -1529,37 +1804,43 @@ class programGUI(QMainWindow):
 
         for wavelength in range(self.signature.wavelengthCount):
             for powerSetting in range(self.signature.powerSettingCount):
-                plotColor = (RGB[wavelength,0]/255,RGB[wavelength,1]/255,RGB[wavelength,2]/255)  
+                plotColor = (RGB[wavelength,0]/255,RGB[wavelength,1]/255,RGB[wavelength,2]/255)
                 connectedLines = True
+
+                plotData = self.structuredData[0:len(self.timePoints),wavelength,powerSetting]
+                plotData[plotData == 0] = np.nan
+
                 self.DataCanvas.drawOnTop(
                     self.timePoints,
-                    [self.structuredData[0:len(self.timePoints),wavelength,powerSetting]],
+                    [plotData],
                     plotColor, connectedLines
                 )
 
     def updateSignature(self):
         self.signature.setParameters(
-            self.wavelengths, self.setPowers, 
-            self.measurementInterval, self.readoutInterval, 
+            self.wavelengths, self.setPowers, self.numberOfCycles,
+            self.measurementInterval, self.sampleRate, self.transientWindowms,
             self.duration, self.signaturePause, self.order
             )
         ###########################################################
-        # print('wavelengths: ', self.wavelengths, 
-        #       'set powers: ', self.setPowers, 
-        #       'measurement Interval: ', self.measurementInterval, 
-        #       'sample rate: ', self.readoutInterval, 
-        #       'duration: ', self.duration, 
-        #       'pauses of: ', self.signaturePause, 
-        #       "order of acquisition: ", self.order)
+        '''
+        print('wavelengths: ', self.wavelengths, 
+              'set powers: ', self.setPowers, self.numberOfCycles,
+              'measurement Interval: ', self.measurementInterval, 
+              'sample interval: ', self.self.sampleRate, self.transientWindowms,
+              'duration: ', self.duration, 
+              'pauses of: ', self.signaturePause, 
+              "order of acquisition: ", self.order)
+        '''
         ############################################################
         if not (self.wavelengths == [] or self.wavelengths == [0]) and \
             not (self.setPowers == [] or self.setPowers == [0] ) and \
-            not (self.duration == 0 or self.readoutInterval == 0) and \
+            not (self.duration == 0 or self.sampleInterval == 0) and \
             not self.order == "":
             
             self.signature.calculateSignature()
             self.sigProfile = self.signature.signature
-            
+                        
             wavelengthCount = len(self.wavelengths)
             
             if wavelengthCount > 0:
@@ -1570,7 +1851,14 @@ class programGUI(QMainWindow):
                 self.SignatureCanvas.axes.clear()
                 for wavelength in range(len(self.wavelengths)):
                     plotColor = (RGB[wavelength,0]/255,RGB[wavelength,1]/255,RGB[wavelength,2]/255)
-                    self.SignatureCanvas.axes.plot(self.sigProfile[wavelength], color=plotColor)
+                    timepoints = [self.measurementInterval * timeIndex for timeIndex in range(len(self.sigProfile[wavelength]))]
+                    self.SignatureCanvas.axes.plot(timepoints, self.sigProfile[wavelength], color=plotColor)
+
+                    ax = self.SignatureCanvas.axes
+                    ax.plot(timepoints, self.sigProfile[wavelength], color=plotColor)
+                    ax.set_xlim(0, self.duration)
+                    ax.set_xticks(np.arange(0, self.duration+1, self.duration/5))  # ticks every 10 units
+
                 self.SignatureCanvas.draw()
             else:
                 print("Nothing to update")

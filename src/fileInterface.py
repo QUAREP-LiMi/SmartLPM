@@ -31,7 +31,7 @@ class TSVAccess():
                         if ',' in value and '[' in value and ']' in value:                            
                             strVal = value[1:-1].split(',')
                             value = []
-                            for element in strVal: value.append(float(element))                            
+                            for element in strVal: value.append(float(element))
                         else:
                             try:
                                 value = float(value)                                

@@ -13,7 +13,7 @@ This program is free software: you can redistribute it and/or modify
     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 
-import csv, sys, os
+import csv, sys, os, math
 import numpy as np
 
 class DataObject:
@@ -50,7 +50,8 @@ class DataObject:
         self.powerSettingCount  = 0
         self.wavelengthCount    = 0
         self.measuredPowerCount = 0
-        self.threshold          = 0
+        self.setThreshold       = 0
+        self.appliedThreshold   = 0
 
         self.dataObjType = 'unknown'
 
@@ -153,9 +154,7 @@ class DataObject:
             Pidx = self.powerSetting.index(int(line[2]))
             self.dataMap[element, :] = [Tidx, Lidx, Pidx]
 
-
         #setMetadata(self, lightSourceModel, lightSourceIdentifier)
-
 
         print(self.fieldLabels)
         print(self.dataMap.shape)
@@ -164,6 +163,10 @@ class DataObject:
     def reassignData(self, signatureString):
         self.setSignature(signatureString)
         print(signatureString)
+
+        if self.setThreshold != self.appliedThreshold:
+            self.dataWasReassigned = False
+
         if not self.content == []:
             print("Reassigning...")
             # find all values above threshold
@@ -193,15 +196,43 @@ class DataObject:
         else:
             print("Open data file or start acquisition")    
 
-    def applyThreshold(self):
-        print("Applying threshold")
-        for index in range(len(self.measuredPower)):
-            if self.measuredPower[index] < self.threshold:
-                self.measuredPower[index] = 0
-            
-    def setThreshold(self, threshold):
-        self.threshold = threshold
-        print("threshold: ", self.threshold)
+    def applyThreshold(self):        
+        if (self.appliedThreshold != self.setThreshold):
+            print("Applying new threshold")
+            for index in range(len(self.measuredPower)):
+                if self.measuredPower[index] < self.setThreshold:
+                    self.measuredPower[index] = 0
+            self.appliedThreshold = self.setThreshold
+        else:
+            print("Threshold has not changed")
+
+    def filterTransientPoints(self, transientWindowMs, measurementInterval):
+        # remove the data points at both sides of the transient windows
+        if measurementInterval <= 0:
+            raise ValueError("measurementInterval must be greater than zero.")
+
+        # Number of points to remove on each side of a zero point.
+        deltaIndex = math.ceil(
+            (transientWindowMs / 1000) / (2 * measurementInterval)
+        )
+
+        vectorLen = len(self.measuredPower)
+        indicesToFilter = set()
+
+        # Work from the original array, then apply filtering only afterward,
+        # so newly set zeroes do not cause a domino effect.
+        for index in range(vectorLen):
+            if(index > 0):
+                if (self.measuredPower[index] == 0 ) :                
+                    minInd = max(0,index - deltaIndex)
+                    maxInd = min(index + deltaIndex + 1, vectorLen)
+                    indicesToFilter.update(range(minInd, maxInd))
+        for index in indicesToFilter:
+            self.measuredPower[index] = 0
+
+    def setThresholdValue(self, threshold):
+        self.setThreshold = threshold
+        print("set threshold: ", self.setThreshold)
 
     def loadDataBySignature(self):
         # Loads the contents of a file using a provided signature
